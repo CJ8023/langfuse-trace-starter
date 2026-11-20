@@ -8,7 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Langfuse 请求追踪过滤与命名配置（反向排除：命中 exclude-uris 前缀的请求不创建 HTTP observation）。
+ * Langfuse 请求追踪过滤与命名配置（反向排除：命中 exclude-uris 的请求不创建 HTTP observation）。
  *
  * <p>默认追踪全部请求——新增业务接口零改动即接入 Langfuse；仅需排除健康检查、
  * 会话 CRUD 等纯管理端点（高频且无 AI 语义）。</p>
@@ -23,16 +23,30 @@ import java.util.List;
 @ConfigurationProperties(prefix = "langfuse.trace")
 public class LangfuseTraceProperties {
 
-    /** 不追踪的请求 URI 前缀（startsWith 匹配）；空列表则所有请求都追踪 */
+    /** 不追踪的请求 URI（路径边界匹配：精确命中或其子路径，见 {@link #isExcluded}）；空列表则所有请求都追踪 */
     private List<String> excludeUris = new ArrayList<>();
 
     /** 请求路径前缀列表 → 模式+标签组合（LLM trace 名前缀 + Langfuse tags）；yml 配置，默认空 */
     private List<UriMapping> uriMappings = new ArrayList<>();
 
-    /** 是否命中排除前缀（ObservationPredicate 用：命中则跳过观测） */
+    /**
+     * 是否命中排除前缀（ObservationPredicate 用：命中则跳过观测）。
+     *
+     * <p>按<b>路径边界</b>匹配：精确命中或其后接 {@code /} 的子路径。早前用裸 {@code startsWith}，
+     * 配置 {@code /api/health} 会连 {@code /api/health-report} 一起排除（业务端点被静默丢 trace，
+     * 且无日志可查）。</p>
+     */
     public boolean isExcluded(String path) {
+        if (path == null) {
+            return false;
+        }
         for (String excludeUri : excludeUris) {
-            if (path.startsWith(excludeUri)) {
+            if (excludeUri == null || excludeUri.isEmpty()) {
+                continue;
+            }
+            String base = excludeUri.endsWith("/")
+                    ? excludeUri.substring(0, excludeUri.length() - 1) : excludeUri;
+            if (path.equals(base) || path.startsWith(base + "/")) {
                 return true;
             }
         }

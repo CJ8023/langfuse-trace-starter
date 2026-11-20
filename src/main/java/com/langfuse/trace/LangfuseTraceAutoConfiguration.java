@@ -24,7 +24,7 @@ import org.springframework.http.server.reactive.observation.ServerRequestObserva
  *   <li>{@link GenAiObservationRecorder}：tool / retrieval / 图节点观测发射器</li>
  *   <li>{@link ObservationPredicate}：排除 {@code langfuse.trace.exclude-uris} 与 OPTIONS 预检</li>
  *   <li>{@link ObservationFilter}：session.id / langfuse.user.id / langfuse.tags 属性写入
- *       （tags 来自 {@code langfuse.trace.tag-uri-mappings}，可配置）</li>
+ *       （tags 来自 {@code langfuse.trace.uri-mappings}；未配置/未命中则不写）</li>
  *   <li>{@link TraceHeaderFilter}：X-Trace-Id / traceparent 响应头回传（仅 reactive WebFlux 生效）</li>
  * </ol>
  *
@@ -77,8 +77,7 @@ public class LangfuseTraceAutoConfiguration {
      * <ul>
      *   <li>{@code session.id} ← X-Session-Id 头（会话聚合；缺省不设，避免假聚合）</li>
      *   <li>{@code langfuse.user.id} ← X-User-Id 头（Langfuse Users 分析；缺省不设）</li>
-     *   <li>{@code langfuse.tags} ← 按 endpoint 映射模式标签（langfuse.trace.tag-uri-mappings，
-     *       默认 chat/rag/agent/graph），供 Langfuse 按功能分类筛选</li>
+     *   <li>{@code langfuse.tags} ← 按 endpoint 映射标签（langfuse.trace.uri-mappings；未配置/未命中则不写）</li>
      * </ul>
      */
     @Bean

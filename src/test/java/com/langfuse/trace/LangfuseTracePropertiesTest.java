@@ -37,6 +37,17 @@ class LangfuseTracePropertiesTest {
     }
 
     @Test
+    void excludeUris按路径边界匹配不误伤同前缀兄弟路径() {
+        LangfuseTraceProperties p = props();
+        // 精确命中与子路径都排除
+        assertThat(p.isExcluded("/api/health")).isTrue();
+        assertThat(p.isExcluded("/api/health/live")).isTrue();
+        // 同前缀的兄弟路径不是子路径，不应被静默排除
+        assertThat(p.isExcluded("/api/health-check")).isFalse();
+        assertThat(p.isExcluded("/actuators")).isFalse();
+    }
+
+    @Test
     void mode按最长前缀匹配() {
         LangfuseTraceProperties p = props();
         assertThat(p.modeForPath("/api/chat/stream")).isEqualTo("chat");

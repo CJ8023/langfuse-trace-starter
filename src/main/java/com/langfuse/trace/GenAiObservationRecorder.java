@@ -47,27 +47,33 @@ public class GenAiObservationRecorder {
 
     // ---------- 工具 ----------
 
-    /** 同步工具路径（observeTool 内部用）：无显式载体，父上下文走当前线程 span/MDC 兜底 */
-    private void startTool(ToolExecutionRequest request) {
-        startTool(request, (RequestTrace) null);
-    }
-
     /**
      * 带显式 RequestTrace 的开启（AgentService 经 {@code Bridge.requestTrace()} 把完整载体
      * 传入回调线程，作兜底——回调线程既无当前 span 又无 MDC 时仍可归属）。父上下文解析顺序：
      * 当前 span（真实嵌套）→ RequestTrace.otelContext（HTTP 父 span）→ traceId 合成远端父；
      * 皆无则跳过（防孤儿 trace）。
+     *
+     * <p>登记键 = {@code traceId|} + 工具键，收尾时按同一键配对；同步路径（{@link #observeTool}）
+     * 用句柄直传、不经登记表，避免"换一个键去查表"的隐式契约（曾导致异常路径漏收尾）。</p>
      */
     public void startTool(ToolExecutionRequest request, RequestTrace requestTrace) {
+        Observation observation = openToolObservation(request, requestTrace);
+        if (observation != null) {
+            toolObservations.put(scopeKey(requestTrace) + toolKey(request), observation);
+        }
+    }
+
+    /** 开启工具 observation（不登记）：同步路径直接拿句柄收尾 */
+    private Observation openToolObservation(ToolExecutionRequest request, RequestTrace requestTrace) {
         if (request == null) {
-            return;
+            return null;
         }
         if (!TraceSpanSupport.hasCurrentSpan() && (requestTrace == null || !requestTrace.usable())) {
-            return;
+            return null;
         }
         try (Scope ignored = requestScope(requestTrace)) {
             if (ignored == null) {
-                return;
+                return null;
             }
             Observation observation = Observation.createNotStarted("tool",
                     () -> new Observation.Context(), observationRegistry);
@@ -77,9 +83,10 @@ public class GenAiObservationRecorder {
             observation.highCardinalityKeyValue("gen_ai.tool.input", nullToEmpty(request.arguments()));
             observation.highCardinalityKeyValue("langfuse.observation.input", nullToEmpty(request.arguments()));
             observation.start();
-            toolObservations.put(scopeKey(requestTrace) + toolKey(request), observation);
+            return observation;
         } catch (Exception e) {
             log.warn("tool observation 开启失败: name={}", request.name(), e);
+            return null;
         }
     }
 
@@ -105,46 +112,45 @@ public class GenAiObservationRecorder {
             return;
         }
         Observation observation = toolObservations.remove(scopeKey(requestTrace) + toolKey(request));
-        if (observation == null) {
-            return;
-        }
-        try {
-            String output = result == null ? "" : result;
-            observation.highCardinalityKeyValue("gen_ai.tool.output", output);
-            observation.highCardinalityKeyValue("langfuse.observation.output", output);
-        } finally {
-            observation.stop();
-        }
+        finishTool(observation, result, null);
     }
 
-    /** 同步工具执行（ToolLoopEngine）：开启 → 执行 → 收尾，异常记 error */
+    /** 同步工具执行（ToolLoopEngine）：开启 → 执行 → 收尾；异常按句柄直接 error 收尾，不经登记表 */
     public String observeTool(ToolExecutionRequest request, Supplier<String> execution) {
-        startTool(request);
+        Observation observation = openToolObservation(request, null);
         try {
             String result = execution.get();
-            endTool(request, result);
+            finishTool(observation, result, null);
             return result;
         } catch (RuntimeException e) {
-            finishToolWithError(request, e);
+            finishTool(observation, null, e);
             throw e;
         }
     }
 
-    private void finishToolWithError(ToolExecutionRequest request, Throwable error) {
-        if (request == null) {
-            return;
-        }
-        Observation observation = toolObservations.remove(toolKey(request));
+    /** 统一收尾：写 output 或 error 后 stop（observation 为 null 时静默跳过） */
+    private void finishTool(Observation observation, String result, Throwable error) {
         if (observation == null) {
             return;
         }
         try {
-            observation.error(error);
-            observation.highCardinalityKeyValue("gen_ai.tool.output",
-                    error.getMessage() == null ? error.toString() : error.getMessage());
+            if (error != null) {
+                observation.error(error);
+                observation.highCardinalityKeyValue("gen_ai.tool.output",
+                        error.getMessage() == null ? error.toString() : error.getMessage());
+            } else {
+                String output = result == null ? "" : result;
+                observation.highCardinalityKeyValue("gen_ai.tool.output", output);
+                observation.highCardinalityKeyValue("langfuse.observation.output", output);
+            }
         } finally {
             observation.stop();
         }
+    }
+
+    /** 单例登记表当前在途数量（泄漏排查/单测断言用） */
+    int activeToolCount() {
+        return toolObservations.size();
     }
 
     /**

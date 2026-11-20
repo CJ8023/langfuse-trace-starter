@@ -13,6 +13,8 @@ import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
 
+import java.util.regex.Pattern;
+
 /**
  * 链路追踪 Filter：唯一职责——把框架 HTTP observation 的 traceId/spanId 经响应头回传给
  * 客户端（前端桥接、Langfuse 排查、HITL 恢复续写同 trace）。
@@ -20,7 +22,8 @@ import reactor.core.publisher.Mono;
  * <p>回传两个响应头：</p>
  * <ul>
  *   <li>{@code X-Trace-Id}：traceId（前端桥接与排查用）</li>
- *   <li>{@code traceparent}：{@code 00-{traceId}-{httpSpanId}-01}——HITL 场景（graph 编排）
+ *   <li>{@code traceparent}：{@code 00-{traceId}-{httpSpanId}-{traceFlags}}（flags 取真实采样位；
+ *       spanId 不可得时不发，避免非法值）——HITL 场景（graph 编排）
  *       主请求中断后，前端 resume 时把该值原样作为入站 {@code traceparent} 带回，框架
  *       {@code HttpWebHandlerAdapter} 自动复用同一 trace_id，主请求 + resume 合并为一条
  *       trace（与 Dify 一次 workflow_run 一条 trace 的标准对齐）</li>
@@ -44,6 +47,11 @@ public class TraceHeaderFilter implements WebFilter {
 
     /** 响应头名：W3C traceparent，resume 续写同 trace 用 */
     private static final String TRACEPARENT = "traceparent";
+
+    /** W3C 合法性校验：traceId 32 位、spanId 16 位小写十六进制 */
+    private static final Pattern TRACE_ID_PATTERN = Pattern.compile("[0-9a-f]{32}");
+
+    private static final Pattern SPAN_ID_PATTERN = Pattern.compile("[0-9a-f]{16}");
 
     private final ObjectProvider<Tracer> tracerProvider;
     private final LangfuseTraceProperties traceProperties;
@@ -74,9 +82,12 @@ public class TraceHeaderFilter implements WebFilter {
                 }
                 if (sc != null) {
                     exchange.getResponse().getHeaders().set(X_TRACE_ID, sc.traceId());
-                    // W3C traceparent：version-00 + traceId + spanId + flags-01（sampled）
-                    exchange.getResponse().getHeaders().set(TRACEPARENT,
-                            "00-" + sc.traceId() + "-" + sc.spanId() + "-01");
+                    // W3C traceparent 仅在 spanId 可用时输出：MDC 降级路径只有 traceId，
+                    // 拼出来会是 00-<traceId>-null-01 这类非法值，resume 原样回传时会被丢弃。
+                    String traceparent = traceparent(sc.traceId(), sc.spanId(), sc.sampled());
+                    if (traceparent != null) {
+                        exchange.getResponse().getHeaders().set(TRACEPARENT, traceparent);
+                    }
                 }
                 return Mono.empty();
             });
@@ -111,16 +122,31 @@ public class TraceHeaderFilter implements WebFilter {
         Tracer tracer = tracerProvider.getIfAvailable();
         Span span = tracer == null ? null : tracer.currentSpan();
         if (span != null) {
-            return new SpanContext(span.context().traceId(), span.context().spanId());
+            return new SpanContext(span.context().traceId(), span.context().spanId(), span.context().sampled());
         }
         String traceId = MDC.get(LangfuseMdcKeys.TRACE_ID_KEY);
-        if (traceId != null && traceId.matches("[0-9a-f]{32}")) {
-            return new SpanContext(traceId, null);
+        if (traceId != null && TRACE_ID_PATTERN.matcher(traceId).matches()) {
+            return new SpanContext(traceId, null, null);
         }
         return null;
     }
 
-    /** 可空 spanId 的 span context（降级 MDC 时无 spanId） */
-    private record SpanContext(String traceId, String spanId) {
+    /**
+     * 拼 W3C {@code traceparent}：{@code 00-{traceId}-{spanId}-{flags}}。
+     * 只在 traceId(32 hex)/spanId(16 hex) 均合法时返回，否则返回 null（宁可不发，也不发非法值，
+     * 非法值会被 W3C 传播器丢弃，导致 HITL resume 新建 trace）。
+     */
+    static String traceparent(String traceId, String spanId, Boolean sampled) {
+        if (traceId == null || !TRACE_ID_PATTERN.matcher(traceId).matches()) {
+            return null;
+        }
+        if (spanId == null || !SPAN_ID_PATTERN.matcher(spanId).matches()) {
+            return null;
+        }
+        return "00-" + traceId + "-" + spanId + "-" + (Boolean.FALSE.equals(sampled) ? "00" : "01");
+    }
+
+    /** 可空 spanId/采样位的 span context（降级 MDC 时无 spanId，采样位未知） */
+    private record SpanContext(String traceId, String spanId, Boolean sampled) {
     }
 }
