@@ -15,7 +15,7 @@
     <artifactId>langfuse-trace-spring-boot-starter</artifactId>
     <version>1.1.0</version>
     <name>langfuse-trace-spring-boot-starter</name>
-    <description>Langchain4j 1.18.1 / Spring Boot 3.5.x 的 OTel-Langfuse v3 追踪 starter：HTTP trace + LLM/tool/retrieval 观测 + 跨线程 trace 传播 + 图节点观测</description>
+    <description>Langchain4j 1.18.1 / Spring Boot 3.5.x 的 OTel-Langfuse v4 追踪 starter：HTTP trace + LLM/tool/retrieval 观测 + 跨线程 trace 传播 + 图节点观测</description>
 
     <properties>
         <!-- 基础版本要求（显式标注，便于迁移到同版本项目） -->
