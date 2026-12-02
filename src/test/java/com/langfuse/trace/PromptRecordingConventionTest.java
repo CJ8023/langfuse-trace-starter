@@ -21,9 +21,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 内部观测标记回归：convention 对内部 LLM 调用（记忆压缩摘要等）不写 trace 列表列
- * （langfuse.trace.*），避免覆盖请求 trace 的 name/input/output；gen_ai 详情与
- * langfuse.observation.type 保留（trace 详情仍可见该内部 generation）。
+ * Langfuse v3/v4 双写回归：generation 写结构化 gen_ai.prompt/completion、trace 名
+ * （{@code langfuse.trace.name}）与 v3 兼容的 trace 级 input/output；整体 IO 另由根 observation
+ * 承载（见 RequestTraceTest，v4 列表列读它）。内部调用不写 trace 级属性，避免覆盖请求 trace。
  */
 class PromptRecordingConventionTest {
 
@@ -52,22 +52,25 @@ class PromptRecordingConventionTest {
     }
 
     @Test
-    void 外部调用写trace列表列() {
+    void 外部调用写结构化详情与trace级属性() {
         KeyValues kvs = convention.getHighCardinalityKeyValues(context("回答"));
-        assertThat(hasKey(kvs, "langfuse.trace.input")).isTrue();
-        assertThat(hasKey(kvs, "langfuse.trace.output")).isTrue();
+        assertThat(hasKey(kvs, "langfuse.observation.type")).isTrue();
         assertThat(hasKey(kvs, "langfuse.trace.name")).isTrue();
         assertThat(hasKey(kvs, "gen_ai.prompt")).isTrue();
+        assertThat(hasKey(kvs, "gen_ai.completion")).isTrue();
+        // v3 兼容：trace 级 input/output 保留（v4 列表列读根 observation，双写不冲突）
+        assertThat(hasKey(kvs, "langfuse.trace.input")).isTrue();
+        assertThat(hasKey(kvs, "langfuse.trace.output")).isTrue();
     }
 
     @Test
-    void 内部调用不写trace列表列但保留gen_ai详情() {
+    void 内部调用不写trace级属性但保留gen_ai详情() {
         MDC.put(LangfuseMdcKeys.INTERNAL_OBSERVATION_KEY, "summary");
         KeyValues kvs = convention.getHighCardinalityKeyValues(context("摘要"));
 
+        assertThat(hasKey(kvs, "langfuse.trace.name")).isFalse();
         assertThat(hasKey(kvs, "langfuse.trace.input")).isFalse();
         assertThat(hasKey(kvs, "langfuse.trace.output")).isFalse();
-        assertThat(hasKey(kvs, "langfuse.trace.name")).isFalse();
         // gen_ai 详情与 observation.type 保留：trace 详情仍可见该内部 generation
         assertThat(hasKey(kvs, "gen_ai.prompt")).isTrue();
         assertThat(hasKey(kvs, "gen_ai.completion")).isTrue();

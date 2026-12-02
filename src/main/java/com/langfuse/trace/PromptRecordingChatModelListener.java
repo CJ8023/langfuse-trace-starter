@@ -49,9 +49,11 @@ public class PromptRecordingChatModelListener implements ChatModelListener {
         // 合成远端父兜底（trace 归属不分裂）。
         try (Scope traceScope = TraceSpanSupport.currentOrSyntheticScope(TraceSpanSupport.mdcTraceId())) {
             ChatModelObservationContext observationContext = new ChatModelObservationContext(requestContext, null, null);
+            // ChatModelDocumentation.start(...) 内部已经调用 Observation.start()，这里不能再 start：
+            // 重复 start 会让 tracing handler 再建一个 span、并把首个 span 当父（首个 span 永不 end、
+            // 不会导出），Langfuse 里 generation 就挂在一个不存在的 parent 上（树断链）。
             Observation observation = ChatModelDocumentation.INSTANCE.start(convention, convention,
                     () -> observationContext, observationRegistry);
-            observation.start();
             Observation.Scope scope = observation.openScope();
             requestContext.attributes().put(OBSERVATION_SCOPE_KEY, scope);
             // openScope 使 generation span 成为 current（micrometer-tracing onScopeOpened 已 bytecode 验证），

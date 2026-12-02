@@ -23,8 +23,9 @@ import org.springframework.http.server.reactive.observation.ServerRequestObserva
  *   <li>{@link PromptRecordingChatModelListener}：LLM 观测发射（gen_ai.* + Langfuse 兼容属性）</li>
  *   <li>{@link GenAiObservationRecorder}：tool / retrieval / 图节点观测发射器</li>
  *   <li>{@link ObservationPredicate}：排除 {@code langfuse.trace.exclude-uris} 与 OPTIONS 预检</li>
- *   <li>{@link ObservationFilter}：session.id / langfuse.user.id / langfuse.tags 属性写入
- *       （tags 来自 {@code langfuse.trace.uri-mappings}；未配置/未命中则不写）</li>
+ *   <li>{@link ObservationFilter}：session.id / langfuse.user.id / tags（v4 名 {@code langfuse.trace.tags}
+ *       + v3 名 {@code langfuse.tags} 双写）属性写入（tags 来自 {@code langfuse.trace.uri-mappings}；
+ *       未配置/未命中则不写）</li>
  *   <li>{@link TraceHeaderFilter}：X-Trace-Id / traceparent 响应头回传（仅 reactive WebFlux 生效）</li>
  * </ol>
  *
@@ -77,7 +78,9 @@ public class LangfuseTraceAutoConfiguration {
      * <ul>
      *   <li>{@code session.id} ← X-Session-Id 头（会话聚合；缺省不设，避免假聚合）</li>
      *   <li>{@code langfuse.user.id} ← X-User-Id 头（Langfuse Users 分析；缺省不设）</li>
-     *   <li>{@code langfuse.tags} ← 按 endpoint 映射标签（langfuse.trace.uri-mappings；未配置/未命中则不写）</li>
+     *   <li>{@code langfuse.trace.tags}（v4 属性名）+ {@code langfuse.tags}（v3 兼容名）← 按 endpoint
+     *       映射标签（langfuse.trace.uri-mappings；未配置/未命中则不写）。双写保证 v3/v4 两代都能筛选，
+     *       不认的一方落到 {@code metadata.attributes}，无害</li>
      * </ul>
      */
     @Bean
@@ -96,6 +99,7 @@ public class LangfuseTraceAutoConfiguration {
                 }
                 String tag = traceProperties.tagForPath(requestContext.getCarrier().getPath().value());
                 if (tag != null) {
+                    requestContext.addHighCardinalityKeyValue(KeyValue.of("langfuse.trace.tags", tag));
                     requestContext.addHighCardinalityKeyValue(KeyValue.of("langfuse.tags", tag));
                 }
             }

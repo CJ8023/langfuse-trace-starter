@@ -77,9 +77,12 @@ public final class ObservationStreamBridges {
         /**
          * 入口补全：input/conversationId 写入 RequestTrace（mode 已由 TraceHeaderFilter 按 path
          * 推导进 shell），并经 {@link RequestTrace#projectMdc} 投影 MDC（含无载体回退）——模型
-         * executor 线程 trace 命名/input 经 TaskDecorator 传播读取；替代各 service 原先手工
+         * executor 线程 trace 命名/MDC 属性经 TaskDecorator 传播读取；替代各 service 原先手工
          * {@code MDC.put(LANGKFUSE_*)}。非 HTTP 入口（RequestTrace 为 null）时回退写 MDC input
          * （mode 缺省，convention 默认 chat）。
+         *
+         * <p>同时把整体输入写根 observation（v4 列表列读它；v3 仍读 generation 上的 trace 级
+         * {@code langfuse.trace.input}，两处双写不冲突）。</p>
          */
         public void complete(String input, String conversationId) {
             if (requestTrace != null) {
@@ -89,6 +92,19 @@ public final class ObservationStreamBridges {
                 }
             }
             RequestTrace.projectMdc(requestTrace, null, input);
+            if (requestTrace != null) {
+                requestTrace.recordObservationInput(input);
+            }
+        }
+
+        /**
+         * 整体输出写根 observation（v4 trace Output）：SSE {@code done} 事件处调用（业务侧薄封装
+         * 持有完整响应文本，starter 的泛型桥接不感知事件协议）。无 HTTP 父 span 时静默跳过。
+         */
+        public void output(String text) {
+            if (requestTrace != null) {
+                requestTrace.recordObservationOutput(text);
+            }
         }
     }
 }

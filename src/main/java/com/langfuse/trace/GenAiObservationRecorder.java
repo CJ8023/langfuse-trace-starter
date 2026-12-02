@@ -258,7 +258,8 @@ public class GenAiObservationRecorder {
 
     // ---------- 检索 ----------
 
-    /** 开启 retrieval observation（ContentRetrieverListener.onRequest 用），返回待收尾句柄 */
+    /** 开启 retrieval observation（ContentRetrieverListener.onRequest 用），返回待收尾句柄。
+     *  {@code langfuse.observation.type} 用 v4 认可值 {@code retriever}（旧值 retrieval 会被回落成 span） */
     public Observation startRetrieval(Query query) {
         String traceId = TraceSpanSupport.mdcTraceId();
         if (!TraceSpanSupport.hasCurrentSpan() && traceId == null) {
@@ -268,7 +269,7 @@ public class GenAiObservationRecorder {
             Observation observation = Observation.createNotStarted("retrieval",
                     () -> new Observation.Context(), observationRegistry);
             observation.contextualName("retrieval");
-            observation.highCardinalityKeyValue("langfuse.observation.type", "retrieval");
+            observation.highCardinalityKeyValue("langfuse.observation.type", "retriever");
             observation.highCardinalityKeyValue("retrieval.query", nullToEmpty(query.text()));
             observation.highCardinalityKeyValue("langfuse.observation.input", nullToEmpty(query.text()));
             observation.start();

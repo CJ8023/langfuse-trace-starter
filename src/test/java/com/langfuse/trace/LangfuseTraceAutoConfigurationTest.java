@@ -76,6 +76,8 @@ class LangfuseTraceAutoConfigurationTest {
 
                     assertThat(highCardinality(observationContext, "session.id")).isEqualTo("sess-1");
                     assertThat(highCardinality(observationContext, "langfuse.user.id")).isEqualTo("user-1");
+                    // v4 名 + v3 兼容名双写
+                    assertThat(highCardinality(observationContext, "langfuse.trace.tags")).isEqualTo("chat");
                     assertThat(highCardinality(observationContext, "langfuse.tags")).isEqualTo("chat");
                 });
     }

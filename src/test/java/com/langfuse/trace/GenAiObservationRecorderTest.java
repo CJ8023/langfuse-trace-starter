@@ -109,6 +109,8 @@ class GenAiObservationRecorderTest {
         });
 
         Observation.Context ctx = handler.single("retrieval");
+        // v4 认可类型名 retriever（retrieval 会被回落为 span）
+        assertThat(TestObservationHandler.hca(ctx, "langfuse.observation.type")).isEqualTo("retriever");
         assertThat(TestObservationHandler.hca(ctx, "retrieval.query")).isEqualTo("杭州天气");
         assertThat(TestObservationHandler.hca(ctx, "retrieval.document")).contains("晴，25 度");
     }

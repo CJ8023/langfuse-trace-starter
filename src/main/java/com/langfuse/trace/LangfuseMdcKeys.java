@@ -15,7 +15,8 @@ public final class LangfuseMdcKeys {
     /** MDC 键：请求模式标记（chat/rag/agent/workflow），由各模式入口写入，经 TaskDecorator 传播到 LLM 线程；LLM trace 命名前缀用 */
     public static final String LANGKFUSE_MODE_KEY = "langfuse.trace.mode";
 
-    /** MDC 键：用户原始 query（trace 级 input 展示用；LLM prompt 为拼接内容时覆盖为其原始 query） */
+    /** MDC 键：用户原始 query（v3 trace 级 input 的来源 + 日志/跨线程透传；v4 列表列另由根
+     *  observation 承载，见 {@link RequestTrace#recordObservationInput}） */
     public static final String LANGKFUSE_INPUT_KEY = "langfuse.trace.input";
 
     /** MDC 键：本次请求使用的 Langfuse 提示词名称（PromptRecordingConvention 读取，关联 generation 到模板） */

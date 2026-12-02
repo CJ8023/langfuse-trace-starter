@@ -27,8 +27,12 @@ import reactor.util.context.ContextView;
  *
  * <p><b>消费</b>：{@link #makeCurrent()} 优先恢复真实 otelContext（HTTP 父 span），无则从
  * traceId 合成远端父；{@link #toMdc()} 把 mode/input 投影回 MDC——模型 executor 线程的
- * {@code PromptRecordingConvention} 仍从 MDC 读 trace 命名/input（该线程非 Reactor 线程，
+ * {@code PromptRecordingConvention} 仍从 MDC 读 trace 命名（该线程非 Reactor 线程，
  * 拿不到通道），经 TaskDecorator 的 MDC 传播生效。</p>
+ *
+ * <p><b>根 observation 整体 IO</b>：Langfuse v4 无独立 trace 实体，trace 的 Input/Output 读根
+ * observation。建壳时捕获的 otelContext 即 HTTP span，故 {@link #recordObservationInput} /
+ * {@link #recordObservationOutput} 可跨线程在任意时刻把整体请求/响应写到根 span。</p>
  */
 public record RequestTrace(
         String traceId,
@@ -97,6 +101,38 @@ public record RequestTrace(
     /** service 入口补全（mode 已由 filter 从 path 推导进 shell）：只补 input/conversationId，保留 shell 的 mode */
     public RequestTrace with(String input, String conversationId) {
         return new RequestTrace(traceId, otelContext, mode, input, sessionId, conversationId);
+    }
+
+    /** 根 observation 属性键：整体请求输入（Langfuse v4 用根 observation 承载 trace 级 input） */
+    private static final String OBSERVATION_INPUT_KEY = "langfuse.observation.input";
+
+    /** 根 observation 属性键：整体响应输出（Langfuse v4 用根 observation 承载 trace 级 output） */
+    private static final String OBSERVATION_OUTPUT_KEY = "langfuse.observation.output";
+
+    /**
+     * 把整体输入写到<b>根 observation</b>（建壳时捕获的 HTTP span）：Langfuse v4 的 trace Input
+     * 列读它（v3 读 generation 上的 trace 级 {@code langfuse.trace.input}，两处双写）。无 HTTP
+     * 父 span（非 HTTP 入口/单测）时静默跳过。
+     */
+    public void recordObservationInput(String input) {
+        writeRootObservationAttribute(OBSERVATION_INPUT_KEY, input);
+    }
+
+    /** 整体输出写根 observation（同上，v4 trace 的 Output 列读根 observation）；流式在 SSE done 时调用 */
+    public void recordObservationOutput(String output) {
+        writeRootObservationAttribute(OBSERVATION_OUTPUT_KEY, output);
+    }
+
+    /** 根 span 仍 recording 时才写；跨线程（boundedElastic/模型回调线程）写同一 span 属性线程安全 */
+    private void writeRootObservationAttribute(String key, String value) {
+        if (otelContext == null || value == null || value.isBlank()) {
+            return;
+        }
+        Span span = Span.fromContext(otelContext);
+        SpanContext spanContext = span.getSpanContext();
+        if (spanContext.isValid() && spanContext.isSampled()) {
+            span.setAttribute(key, value);
+        }
     }
 
     /** 是否可作为父上下文（otelContext 或 traceId 任一可用） */

@@ -27,15 +27,21 @@ import java.util.Map;
  *
  * <p>langchain4j 默认 convention 只记录元数据（provider/model/耗时/token），不记录
  * prompt/completion 内容——Langfuse 因此显示 input/output 为空。本类补充结构化消息到
- * {@code gen_ai.*}，并用 Langfuse 专属命名空间控制 trace 列表列：</p>
+ * {@code gen_ai.*}，并同时写 v3/v4 两代 trace 属性（<b>双写兼容</b>）：</p>
  * <ul>
  *   <li>{@code gen_ai.prompt/completion}：generation 详情的结构化 Input/Output（OpenAI 风格消息数组，
  *       含 tool 消息/tool_calls，Langfuse 渲染为消息列表）。</li>
- *   <li>{@code langfuse.trace.name/input/output}：trace 列表的 Name/Input/Output 列（纯文本）。</li>
+ *   <li>{@code langfuse.trace.name}：trace 名（v3/v4 均取任一 span 上的该属性）。</li>
+ *   <li>{@code langfuse.trace.input/output}：v3 的 trace 列表 Input/Output 列；v4 保留该属性兼容
+ *       旧版 trace 级 evaluator（v4 列表列改读根 observation，由 {@link RequestTrace} 另写）。</li>
  * </ul>
  * <p>注意：Langfuse 的 OTel 映射用 waterfall 取 input/output，{@code langfuse.observation.input/output}
  * 优先级<b>高于</b> {@code gen_ai.prompt}——若写了会盖掉结构化详情，故本类<b>不写</b>
- * langfuse.observation.* 的 input/output，只保留 trace 列表列所需的 langfuse.trace.*。</p>
+ * langfuse.observation.* 的 input/output。</p>
+ * <p>整体请求/响应另由<b>根 observation</b>（HTTP span）承载（v4 列表列）：见
+ * {@link RequestTrace#recordObservationInput} / {@link RequestTrace#recordObservationOutput}
+ * （流式由 {@link ObservationStreamBridges.Bridge} 触发）。与 trace 级双写不冲突：v3 认 trace 级，
+ * v4 认根 observation。</p>
  * <p>token：默认 convention 仅发新版分项（{@code gen_ai.usage.input_tokens/output_tokens}），
  * 本类补<b>旧版名</b> {@code gen_ai.usage.prompt_tokens/completion_tokens}（Langfuse v3.222 的
  * Input/Output usage 列读旧名）+ {@code gen_ai.usage.total_tokens}。</p>
@@ -130,7 +136,11 @@ public class PromptRecordingConvention extends DefaultChatModelConvention {
         return kvs;
     }
 
-    /** 详情走结构化 gen_ai.*，trace 列表列走纯文本 langfuse.trace.*（不写 langfuse.observation.input/output） */
+    /**
+     * 详情走结构化 gen_ai.*，trace 级属性同时写 v3 兼容形状（trace.name/input/output）——
+     * v4 列表列改读根 observation，但保留 trace.input/output 供旧版 trace 级 evaluator；
+     * 双写不冲突。本类不写 langfuse.observation.input/output（会盖掉结构化 gen_ai.prompt）。
+     */
     private KeyValues appendLangfuse(KeyValues kvs, ChatModelObservationContext context) {
         kvs = kvs.and("langfuse.observation.type", "generation");
         // 内部 LLM 调用（记忆压缩摘要等）：仍写 gen_ai.prompt/completion（trace 详情可见），
@@ -146,7 +156,7 @@ public class PromptRecordingConvention extends DefaultChatModelConvention {
             }
             if (!internal) {
                 // 原始 query 优先取 MDC（graph 等场景 LLM prompt 为拼接内容，需用入口 query 覆盖）；
-                // 无则回退从消息里提取用户输入。
+                // 无则回退从消息里提取用户输入。v3 的 trace 列表 Input 列读该属性。
                 String mdcInput = MDC.get(LangfuseMdcKeys.LANGKFUSE_INPUT_KEY);
                 String input = (mdcInput != null && !mdcInput.isBlank())
                         ? mdcInput : extractUserInput(messages);

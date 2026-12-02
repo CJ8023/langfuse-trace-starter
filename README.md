@@ -4,7 +4,7 @@ Langchain4j 应用接入 [Langfuse](https://langfuse.com)（LLM 可观测平台�
 从 `langchain4j-ddd-service` 的 `shared.observation` 包抽取、解耦后封装为独立组件，
 **开箱即用、可整体迁移到相同版本基线（Spring Boot 3.5.x / langchain4j 1.18.1 / langgraph4j 1.8.24）的其他项目**。
 
-- 坐标：`com.cj:langfuse-trace-spring-boot-starter:1.1.0`
+- 坐标：`com.cj:langfuse-trace-spring-boot-starter:2.0.1`
 - 代码包：`com.langfuse.trace.*`
 
 ---
@@ -13,6 +13,7 @@ Langchain4j 应用接入 [Langfuse](https://langfuse.com)（LLM 可观测平台�
 
 - [背景](#背景)
 - [适配版本](#适配版本)
+- [Langfuse v3 / v4 双写兼容](#langfuse-v3--v4-双写兼容)
 - [技术实现](#技术实现)
   - [整体架构](#整体架构)
   - [核心类职责](#核心类职责)
@@ -36,8 +37,8 @@ Langchain4j 应用接入 [Langfuse](https://langfuse.com)（LLM 可观测平台�
 
 Langfuse 官方通过 **OTLP + OpenTelemetry 语义约定**接入 trace。langchain4j 应用直接接入需要大量样板代码：
 
-1. HTTP 层：为每个请求创建 HTTP observation、回传 `X-Trace-Id`，并按业务端点打 `langfuse.tags`；
-2. 模型层：注册 `ChatModelListener` 产出 `gen_ai.*` 语义 span，并在 trace 上写 `langfuse.trace.name/input/output`、关联提示词模板版本；
+1. HTTP 层：为每个请求创建 HTTP observation、回传 `X-Trace-Id`，并按业务端点打 `langfuse.trace.tags`；
+2. 模型层：注册 `ChatModelListener` 产出 `gen_ai.*` 语义 span，并写 `langfuse.trace.name/input/output`（v3 兼容；v4 列表列另写根 observation）、关联提示词模板版本；
 3. 线程传播：langchain4j 流式模型在独立 executor 线程、RAG/图节点在 `boundedElastic` 线程执行——**MDC 与 OTel Context 必须手动跨线程投影**，否则 trace 断链、命名模式丢失；
 4. 图编排：langgraph4j 每个节点需开启 span observation（HITL 审批等异步 resume 场景尤其关键）；
 5. 流式响应：SSE 事件流中要持续携带 trace 上下文。
@@ -77,6 +78,39 @@ Langfuse 官方通过 **OTLP + OpenTelemetry 语义约定**接入 trace。langch
 
 ---
 
+## Langfuse v3 / v4 双写兼容
+
+Langfuse v4 改为 **observations-first 数据模型**：不再有独立 trace 实体，trace 只是同一 `trace_id`
+下 observation 的逻辑分组；trace 级属性（user/session/tags 等）需要落在每个需要筛选的 span 上。
+本 Starter 2.0.1 采用 **v3/v4 属性双写（超集）**：同一份 OTLP 数据同时满足两代数据模型，v3 与 v4
+服务端各取所需字段；出站头 `x-langfuse-ingestion-version: 4` 可**无条件**携带（v3 服务端忽略未知头，
+仍走 v3 入库；v4 服务端据此走新数据模型 + 实时入库）。对照官方
+[OTel 属性映射](https://langfuse.com/integrations/native/opentelemetry#property-mapping)：
+
+| 数据 | v3 取哪条 | v4 取哪条 | 本 Starter 写法 |
+|---|---|---|---|
+| 整体 Input/Output | trace 级 `langfuse.trace.input/output` | 根 observation 的 `langfuse.observation.input/output` | **两处都写**：generation 写 trace 级；`RequestTrace.recordObservationInput/Output` 写 HTTP 根 span（流式由 `Bridge.complete(input, …)` / `Bridge.output(text)` 触发） |
+| operation IO | `gen_ai.prompt/completion` | 同（优先级低于 observation.input） | generation 用 `gen_ai.prompt/completion`（结构化消息，**不写** observation.input 以免盖掉消息数组） |
+| trace 名 | `langfuse.trace.name`（任一 span） | 同 | `PromptRecordingConvention` 写 `模式前缀 + 模型名`；内部调用（记忆压缩等）不写，避免覆盖 |
+| tags | `langfuse.tags`（1.x 线上验证） | `langfuse.trace.tags` | HTTP observation 上**两个名字都写**；不认的一方落到 `metadata.attributes`，无害 |
+| session/user | `session.id` / `langfuse.user.id` | 同 | HTTP observation 上写（`X-Session-Id` / `X-User-Id`） |
+| observation 类型 | 同一套 observation 类型 | 认可值 `span/generation/tool/retriever/…` | generation / tool / **retriever** / span（node）；v3 若不认 `retriever` 回落为 span，与旧行为等价 |
+| prompt 关联 | `langfuse.prompt.name` + `langfuse.prompt.version`（数值） | 同 | convention + listener 写（版本号走 OTel 数值属性） |
+| OTLP 头 | 忽略 | `x-langfuse-ingestion-version: 4`（不加则直连数据**延迟最多 10 分钟**，且不进 v2 API） | 宿主在 `management.otlp.tracing.headers` 配置（见下方 yml 示例），可无条件携带 |
+
+> **v3 侧需 canary 验证一次**：v3 服务端对未知 `x-langfuse-ingestion-version` 头应为无操作（HTTP 层忽略，
+> 该头由 v4 引入），建议用一条 canary trace 同时打本地 v3（docker tag 3）与一个 v4 实例确认。
+
+> **已知边界（需宿主补齐）**：v4 建议用 OTel Baggage + `BaggageSpanProcessor` 把 user/session/tags/trace_name
+> 复制到**每个** span 以支持按 observation 筛选。本 Starter 只把 trace 级属性写在 HTTP 根 span（及
+> generation 的 trace 名）上——starter 手工创建的 observation 未复制这些属性；若要按 observation 维度
+> 筛选，宿主可注册 Spring Boot 3.5 暴露的 `SpanProcessor` bean（`BaggageSpanProcessor` 等价实现）配合
+> 在请求入口设置 baggage。v3 不受影响（trace 级属性写在任一 span 即可）。
+
+---
+
+---
+
 ## 技术实现
 
 ### 整体架构
@@ -97,7 +131,7 @@ WebFlux 过滤器链
    ▼
 ChatModelListener（自动装配）
    └─ PromptRecordingChatModelListener + PromptRecordingConvention
-        gen_ai.* span / langfuse.trace.name/input/output / prompt 模板版本
+        gen_ai.* span / langfuse.trace.name/input/output（v3）+ 根 observation IO（v4）/ prompt 模板版本
    ▼
 micrometer-tracing-bridge-otel → opentelemetry-exporter-otlp → Langfuse OTLP 端点
 ```
@@ -106,14 +140,14 @@ micrometer-tracing-bridge-otel → opentelemetry-exporter-otlp → Langfuse OTLP
 
 | 类 | 职责 |
 |---|---|
-| `RequestTrace` | trace 上下文三通道载体：Reactor context（`apiReq`）→ RunnableConfig.metadata（`api.req`）→ 方法参数/闭包；记录 traceId / OTel Context / 模式 / 输入 / 会话 ID；`capture()` 捕获调用线程 OTel Context + MDC |
+| `RequestTrace` | trace 上下文三通道载体：Reactor context（`apiReq`）→ RunnableConfig.metadata（`api.req`）→ 方法参数/闭包；记录 traceId / OTel Context / 模式 / 输入 / 会话 ID；`capture()` 捕获调用线程 OTel Context + MDC；`recordObservationInput/Output` 把整体 IO 写到根 observation（v4 列表列） |
 | `TraceSpanSupport` | 观测执行器：`currentOrSyntheticScope`（无父 span 时合成远端父）、`reactorObservationScope`（Reactor 信号路径建 Observation.Scope）、`captureTrace`；内部 `TraceExecution` 提供 **OTel Context + MDC 双投影** |
 | `TraceHeaderFilter` | WebFlux `WebFilter`：拦截请求 → `buildShell` 建 `RequestTrace` → `contextWrite(apiReq)` → 响应 `beforeCommit` 回传 `X-Trace-Id`/`traceparent`；降级链：当前 span → MDC `traceId` |
-| `PromptRecordingConvention` | `DefaultChatModelConvention` 子类：写 `gen_ai.prompt/completion`、`langfuse.trace.name/input/output`、`gen_ai.usage.*`、`langfuse.prompt.name`；trace 名前缀读 MDC `langfuse.trace.mode`（缺省 `chat`） |
+| `PromptRecordingConvention` | `DefaultChatModelConvention` 子类：写 `gen_ai.prompt/completion`、`langfuse.trace.name/input/output`（v3 兼容）、`gen_ai.usage.*`、`langfuse.prompt.name`；trace 名前缀读 MDC `langfuse.trace.mode`（缺省 `chat`）；**不写** `langfuse.observation.input/output`（会盖掉结构化消息） |
 | `PromptRecordingChatModelListener` | `ChatModelListener`：`onRequest` 开启 scope + 记录 prompt 版本属性，`onResponse/onError` 关闭 |
 | `InternalChatModel` | 内部 LLM 调用装饰器（记忆压缩摘要等）：委托调用期间写 `langfuse.internal-observation` MDC 标记，convention 据此把 span 名改为原因、跳过 trace 列表列；`provider/listeners/capabilities/defaultRequestParameters` 全部透传 |
-| `GenAiObservationRecorder` | 手动观测：工具调用（`startTool/endTool/observeTool/abortTools`）、图节点（`startNode/endNode`）、检索（`ContentRetrieverListener`） |
-| `ObservationStreamBridges` | **泛型流式桥接** `bridge(Consumer<Bridge<S>>)` 返回 `Flux<S>`：`boundedElastic` 订阅 + 信号路径建 Observation.Scope；与具体事件协议解耦 |
+| `GenAiObservationRecorder` | 手动观测：工具调用（`startTool/endTool/observeTool/abortTools`）、图节点（`startNode/endNode`）、检索（`ContentRetrieverListener`）；`langfuse.observation.type` 取 v4 认可值（tool/span/retriever） |
+| `ObservationStreamBridges` | **泛型流式桥接** `bridge(Consumer<Bridge<S>>)` 返回 `Flux<S>`：`boundedElastic` 订阅 + 信号路径建 Observation.Scope；`complete()` 补全输入并写根 observation，`output()` 写整体输出；与具体事件协议解耦 |
 | `GraphTracePropagation` | langgraph4j 工具类：`captureTo`（写 `RunnableConfig.metadata`）、`nodeWrapHook`（节点线程恢复 span 树 + MDC）、`nodeObservationHook`（节点 span）、`observationInput`（HITL 审批审计） |
 | `LangChain4jStreamingExecutorConfig` | 覆盖 OpenAI / Ollama 流式模型的 `*StreamingChatModelTaskExecutor` bean：`TaskDecorator` 提交时捕获 OTel Context + MDC，任务内恢复；显式先于 provider `AutoConfig` 装配 |
 | `LangfuseTraceProperties` | `@ConfigurationProperties(prefix = "langfuse.trace")`：排除 URI、路径前缀列表→模式+标签组合（`uriMappings`，内嵌 `uris`/`mode`/`tag`） |
@@ -164,7 +198,8 @@ public static final class Bridge<S> {
     public FluxSink<S> sink();
     public String traceId();
     public RequestTrace requestTrace();
-    public void complete(String input, String conversationId);  // 入口补全 + MDC 投影
+    public void complete(String input, String conversationId);  // 入口补全 + MDC 投影 + 根 observation input
+    public void output(String text);                            // 整体输出写根 observation（v4 trace Output）
 }
 ```
 
@@ -197,7 +232,7 @@ com.langfuse.trace.LangChain4jStreamingExecutorConfig
 | `observationChatModelListener` | `@ConditionalOnClass(ChatModelListener)` + `@ConditionalOnMissingBean` | 模型级 gen_ai 观测 |
 | `genAiObservationRecorder` | 同上 | 工具/节点/检索手动观测 |
 | `langfuseHttpExcludePredicate` | — | HTTP observation 排除（exclude-uris + OPTIONS） |
-| `langfuseSessionFilter` | — | `ObservationFilter`：HTTP observation 上写 `session.id` / `langfuse.user.id` / `langfuse.tags` |
+| `langfuseSessionFilter` | — | `ObservationFilter`：HTTP observation 上写 `session.id` / `langfuse.user.id` / `langfuse.trace.tags` |
 | `traceHeaderFilter` | `@ConditionalOnWebApplication(type = REACTIVE)` + `@ConditionalOnMissingBean` | `X-Trace-Id` / `traceparent` 回传 |
 
 `LangChain4jStreamingExecutorConfig` 以 `@AutoConfiguration(beforeName = ...)` 先于 provider 的 `AutoConfig`
@@ -214,7 +249,7 @@ com.langfuse.trace.LangChain4jStreamingExecutorConfig
 <dependency>
     <groupId>com.cj</groupId>
     <artifactId>langfuse-trace-spring-boot-starter</artifactId>
-    <version>1.1.0</version>
+    <version>2.0.1</version>
 </dependency>
 ```
 
@@ -259,17 +294,20 @@ langfuse:
         mode: structured     # 仅设模式，不设标签
 ```
 
-OTLP 导出端点按环境配置（在宿主的 application-dev/prod.yml）：
+OTLP 导出端点按环境配置（在宿主的 application-dev/prod.yml，Spring Boot 3.5 使用 `management.otlp.tracing.*`）：
 
 ```yaml
 management:
+  tracing:
+    enabled: true                # 关闭 tracing 用 management.tracing.enabled=false
   otlp:
     tracing:
-      export:
-        enabled: ${LANGFUSE_OTLP_ENABLED:true}
-        endpoint: ${LANGFUSE_OTLP_ENDPOINT:http://localhost:3000/api/public/otel/v1/traces}
-        headers:
-          Authorization: Basic ${LANGFUSE_AUTH:}
+      endpoint: ${LANGFUSE_OTLP_ENDPOINT:http://localhost:3000/api/public/otel/v1/traces}
+      headers:
+        Authorization: Basic ${LANGFUSE_AUTH:}
+        # Langfuse v4：走 v4 数据模型 + 实时入库（不加此头直连 OTLP 的数据最多延迟 10 分钟）。
+        # 可无条件携带：v3 服务端忽略未知头，仍按 v3 入库，故 v3/v4 共用一份配置
+        x-langfuse-ingestion-version: "4"
 ```
 
 > `uri-mappings` **无内置默认值，必须由调用方配置**；
@@ -291,7 +329,10 @@ public final class SseObservationStreamBridges {
         public RequestTrace requestTrace() { return delegate.requestTrace(); }
         public void complete(String input, String conversationId) { delegate.complete(input, conversationId); }
         public void delta(String text) { /* sink().next(EVENT_DELTA, ...) */ }
-        public void done(ChatResponse r, String conversationId) { /* sink().next(EVENT_DONE, ...); complete() */ }
+        public void done(ChatResponse r, String conversationId) {
+            delegate.output(r.aiMessage().text());   // v4：整体输出写根 observation
+            /* sink().next(EVENT_DONE, ...); sink().complete(); */
+        }
         public void error(Throwable t) { /* sink().next(EVENT_ERROR, ...); sink().error(t) */ }
     }
 }
@@ -329,8 +370,9 @@ Langfuse 侧即可看到本次 LLM 调用使用的提示词模板名与版本。
 
 1. 启动后访问业务端点，响应头应携带 `X-Trace-Id`；
 2. 控制台日志按 `%X{traceId:-}` 渲染，同一次请求所有线程日志 traceId 一致（含流式 executor、图节点、摘要压缩线程）；
-3. Langfuse 控制台按 `langfuse.trace.name` 前缀与 `tags` 筛选，能聚合到 LLM span、工具 span、节点 span；
-4. 流式接口的 SSE 事件序列完整（delta/done/error），且单条 trace 内包含完整调用链。
+3. Langfuse 控制台 trace 列表的 Input/Output：v3 读 generation 上的 `langfuse.trace.input/output`，v4 读**根 observation**（HTTP span）——输入由 `Bridge.complete` 写入，输出由 `Bridge.output`（或 `RequestTrace.recordObservationOutput`）写入；按 `langfuse.trace.name` 前缀与 `tags` 能筛选到 LLM span、工具 span、节点 span；
+4. 流式接口的 SSE 事件序列完整（delta/done/error），且单条 trace 内包含完整调用链；
+5. v4 实例数据实时可见（未配 `x-langfuse-ingestion-version: 4` 时可能延迟至 10 分钟）；v3 实例不受该头影响、也无 4xx。
 
 ---
 
@@ -346,6 +388,11 @@ Langfuse 侧即可看到本次 LLM 调用使用的提示词模板名与版本。
 | 非 OpenAI/Ollama provider 流式 trace 断链 | 当前 starter 覆盖 OpenAI 与 Ollama 流式 executor 的 MDC/OTel 传播；其他 provider 参照 `LangChain4jStreamingExecutorConfig` 的同款 `TaskDecorator` 模式加一个同名 bean 方法 |
 | 浏览器读不到 `X-Trace-Id` / `traceparent` | CORS 默认不暴露自定义响应头，宿主需在 CORS 配置中 `exposedHeaders("X-Trace-Id", "traceparent")` |
 | `traceparent` 有时不返回 | 仅在有真实 HTTP span（spanId 可用）时返回；只有 MDC traceId 的降级路径不发，避免输出非法值 |
+| OTLP 数据在 v4 中延迟约 10 分钟/不进 v2 API | OTLP 导出头缺 `x-langfuse-ingestion-version: 4`（见「使用方式 2」）；v3 服务端忽略该头，可无条件携带 |
+| v3 中 trace 列表 Input/Output 为空 | generation 上应写 `langfuse.trace.input/output`（本组件默认写；内部调用按设计不写）；确认 MDC `langfuse.trace.input` 或消息列表非空 |
+| v4 trace 列表 Input/Output 为空 | 整体 IO 要写根 observation：流式 `Bridge.complete(input…)` + `Bridge.output(text)`；同步接口用 `RequestTrace.recordObservationInput/Output` |
+| v4 中 tags 筛选不生效 | 1.x 只写 `langfuse.tags`，2.0.1 起双写 `langfuse.trace.tags`；且只写在 HTTP 根 span 上，按 observation 维度筛选需宿主按官方 Baggage 方案复制到所有 span |
+| v4 中 retriever 观测被识别为普通 span | `langfuse.observation.type` 必须取认可值（`retriever` 而非 `retrieval`）；2.0.1 已修正 |
 
 ---
 
@@ -354,5 +401,6 @@ Langfuse 侧即可看到本次 LLM 调用使用的提示词模板名与版本。
 - [ ] `pom.xml` `<version>` 升版
 - [ ] README 顶部「坐标」与「引入依赖」两处版本号同步
 - [ ] `mvn -B clean test` 全绿（需 Maven ≥ 3.6.3）
-- [ ] `git tag v<version>` 并推送
+- [ ] 宿主 OTLP 导出头含 `x-langfuse-ingestion-version: 4`（v4 实时入库/新数据模型；v3 服务端忽略该头，可共用配置）
+- [ ] `git tag <tag>` 并推送
 
